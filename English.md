@@ -38,3 +38,20 @@ protected run(cb: () => Promise<void>): void {
     })
 }
 ```
+
+
+## Semaphore  
+We have added reentrancy detection functionality to the core Semaphore. It can be used either as a reentrant lock or configured to throw an exception upon reentrancy.
+
+Reentrancy detection is implemented using `AsyncLocalStorage`, so it currently only works in Node.js environments.
+
+## LazyInitializer  
+As the name suggests, the Lazy Initializer performs asynchronous initialization only once. It is useful when you need to initialize in places where `await` cannot be used, such as in constructors, by deferring the actual initialization until the point of use.
+
+You can also start the initialization concurrently by specifying the `eager` option.
+
+### CoreLazyInitializer  
+A Lazy Initializer using a core Semaphore with a concurrency of 1. If reentrancy occurs due to mutual calls, it will result in a deadlock.
+
+### LazyInitializer  
+A Lazy Initializer using a Semaphore with a concurrency of 1. If reentrancy occurs due to mutual calls, it throws a `SynchronizerReentrantExecutionError`.
