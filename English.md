@@ -545,7 +545,7 @@ Here's a practical example of bulk deleting objects with a specific prefix from 
 
 ```typescript
 import { SynchronizerProvider } from 'ya-syn'
-import { S3Client, ListObjectsV2Command, DeleteObjectCommand } from '@aws-sdk/client-s3'
+import { S3Client, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3'
 
 const sp = new SynchronizerProvider()
 const s3Client = new S3Client({ region: 'us-east-1' })
@@ -558,69 +558,80 @@ let deletedObjects = 0
 let failedObjects = 0
 
 await sp.executeTasks({
-    // Delete up to 10 objects concurrently
-    maxTasksInFlight: 10,
+    // Process up to 3 batches concurrently
+    maxTasksInFlight: 3,
 
     // Task source: List objects from S3 (with pagination support)
     taskSource: async function* () {
         let continuationToken: string | undefined = undefined
+        let batchNumber = 0
 
         do {
-            // List objects from S3
+            // List objects from S3 (up to 1000 objects)
             const command = new ListObjectsV2Command({
                 Bucket: bucketName,
                 Prefix: prefix,
                 ContinuationToken: continuationToken,
-                MaxKeys: 1000  // Max 1000 objects per request
+                MaxKeys: 1000
             })
 
             const response = await s3Client.send(command)
 
-            // Yield each object as a task
-            if (response.Contents) {
-                for (const obj of response.Contents) {
-                    if (obj.Key) {
-                        totalObjects++
-                        yield {
-                            executionId: `delete:${obj.Key}`,
-                            task: {
-                                key: obj.Key,
-                                size: obj.Size || 0
-                            }
-                        }
-                    }
+            // Yield one listObjects result (up to 1000 objects) as a single task
+            if (response.Contents && response.Contents.length > 0) {
+                const objects = response.Contents.filter(obj => obj.Key).map(obj => ({
+                    Key: obj.Key!
+                }))
+
+                totalObjects += objects.length
+                batchNumber++
+
+                yield {
+                    executionId: `delete-batch:${batchNumber}`,
+                    task: objects
                 }
+
+                console.log(`Batch ${batchNumber}: ${objects.length} objects queued (total: ${totalObjects})`)
             }
 
-            // Check if there are more pages
             continuationToken = response.NextContinuationToken
-            console.log(`Listed ${totalObjects} objects so far...`)
 
         } while (continuationToken)
 
         console.log(`Total objects to delete: ${totalObjects}`)
     }(),
 
-    // Task executor: Delete each object
-    taskExecutor: async ({ task }) => {
-        const command = new DeleteObjectCommand({
+    // Task executor: Delete objects in bulk (up to 1000 objects)
+    taskExecutor: async ({ task: objects }) => {
+        const command = new DeleteObjectsCommand({
             Bucket: bucketName,
-            Key: task.key
+            Delete: {
+                Objects: objects
+            }
         })
 
-        await s3Client.send(command)
-        deletedObjects++
+        const response = await s3Client.send(command)
 
-        // Progress display (every 100 objects)
-        if (deletedObjects % 100 === 0) {
-            console.log(`Progress: ${deletedObjects}/${totalObjects} objects deleted (${Math.round(deletedObjects/totalObjects*100)}%)`)
+        // Count successes and failures
+        const deleted = response.Deleted?.length || 0
+        const failed = response.Errors?.length || 0
+
+        deletedObjects += deleted
+        failedObjects += failed
+
+        console.log(`Deleted ${deleted} objects (${failed} failed). Total: ${deletedObjects}/${totalObjects}`)
+
+        // Log detailed errors if any deletions failed
+        if (response.Errors && response.Errors.length > 0) {
+            response.Errors.forEach(error => {
+                console.error(`Failed to delete ${error.Key}: ${error.Code} - ${error.Message}`)
+            })
         }
     },
 
-    // Error handling: Log failures and continue processing
+    // Error handling: When entire batch deletion fails
     onTaskError: (error) => {
-        failedObjects++
-        console.error(`Delete failed (${failedObjects} failures so far):`, error.message)
+        console.error('Batch deletion failed:', error.message)
     }
 })
 
@@ -630,11 +641,11 @@ console.log(`Success: ${deletedObjects}, Failed: ${failedObjects}, Total: ${tota
 
 This example demonstrates:
 
-1. **Dynamic task generation**: Enumerate objects with `listObjectsV2` pagination
-2. **Concurrent deletion**: Delete up to 10 objects simultaneously
-3. **Progress display**: Log progress every 100 objects
-4. **Error handling**: Continue overall processing even if individual deletions fail
-5. **Statistics**: Display success/failure/total counts at the end
+1. **Efficient bulk deletion**: Treat one `ListObjectsV2` result (up to 1000 objects) as a single task, delete in bulk with `DeleteObjectsCommand`
+2. **Pagination support**: Process all S3 objects with pagination
+3. **Concurrent processing**: Process up to 3 batches simultaneously
+4. **Detailed error reporting**: Log individual object deletion failures in detail
+5. **Statistics**: Display success/failure/total counts
 
 ### maxTasksInFlight vs maxTasksInExecution
 
