@@ -1,5 +1,561 @@
 # Architecture
 
+## Overview
+
+ya-syn is a library that provides synchronization control for asynchronous operations in JavaScript. In single-threaded JavaScript environments, it properly manages the execution of asynchronous callbacks using async/await.
+
+---
+
+## SynchronizerProvider
+
+### Overview
+
+SynchronizerProvider is a factory class that efficiently manages and creates Synchronizer instances. By using this class, you can easily obtain and share Synchronizers tied to keys or objects.
+
+### Features
+
+- **Key-based management**: Retrieve and share Synchronizers using string keys
+- **Object-based management**: Manage Synchronizers with weak references using object instances as keys
+- **Unified event management**: Set event listeners at the provider level
+- **Component creation**: Provides functionality to create CachedProvider, TaskExecutor, and more
+
+### Basic Usage
+
+#### Creating a Global Provider
+
+```typescript
+import { SynchronizerProvider } from 'ya-syn'
+
+// Provider shared across the entire application
+const sp = new SynchronizerProvider({
+    providerId: 'MyApp',
+    onEvent: (event) => {
+        // Monitor events from all Synchronizers
+        console.log(`[${event.context.synchronizerId}] ${event.type}`)
+    }
+})
+```
+
+#### forKey() - Get Synchronizer by String Key
+
+The same Synchronizer instance is always returned for the same key.
+
+```typescript
+// Synchronize processing per user ID
+const userId = '12345'
+const userSync = sp.forKey(`user:${userId}`)
+
+await userSync.synchronized(async () => {
+    // Exclusive control for this user's processing
+    const profile = await fetchUserProfile(userId)
+    await updateUserProfile(userId, profile)
+})
+
+// Same key returns same Synchronizer
+console.log(sp.forKey('user:12345') === sp.forKey('user:12345'))  // true
+console.log(sp.forKey('user:12345') === sp.forKey('user:67890'))  // false
+```
+
+#### forObject() - Get Synchronizer Using Object as Key
+
+You can synchronize processing per instance or per class.
+
+```typescript
+class BankAccount {
+    private balance = 0
+    private sync = sp.forObject(this)  // Synchronizer per instance
+    private static classSync = sp.forObject(BankAccount)  // Synchronizer for entire class
+
+    async deposit(amount: number) {
+        return this.sync.synchronized(async () => {
+            // Synchronize only this instance's processing
+            this.balance += amount
+            return this.balance
+        })
+    }
+
+    async withdraw(amount: number) {
+        return this.sync.synchronized(async () => {
+            if (this.balance >= amount) {
+                this.balance -= amount
+                return this.balance
+            }
+            throw new Error('Insufficient funds')
+        })
+    }
+
+    static async generateReport() {
+        return BankAccount.classSync.synchronized(async () => {
+            // Synchronize processing for all instances
+            console.log('Generating report...')
+        })
+    }
+}
+
+// Different accounts can be processed in parallel
+const account1 = new BankAccount()
+const account2 = new BankAccount()
+
+await Promise.all([
+    account1.deposit(100),  // Can run in parallel
+    account2.deposit(200),  // Can run in parallel
+])
+
+// Same account is processed sequentially
+await Promise.all([
+    account1.deposit(100),  // Sequential execution
+    account1.deposit(200),  // Sequential execution
+])
+```
+
+### Practical Examples
+
+#### 1. Managing API Rate Limits
+
+```typescript
+const sp = new SynchronizerProvider()
+
+async function callApi(endpoint: string, params: any) {
+    // Apply rate limit per endpoint
+    const sync = sp.forKey(`api:${endpoint}`, 5)  // Max 5 concurrent executions
+
+    return sync.synchronized(async () => {
+        const response = await fetch(`/api/${endpoint}`, {
+            method: 'POST',
+            body: JSON.stringify(params)
+        })
+        return response.json()
+    })
+}
+
+// Requests to the same endpoint are limited to 5 concurrent executions
+const results = await Promise.all([
+    callApi('users', { id: 1 }),
+    callApi('users', { id: 2 }),
+    callApi('users', { id: 3 }),
+    callApi('users', { id: 4 }),
+    callApi('users', { id: 5 }),
+    callApi('users', { id: 6 }),  // 6th and beyond wait
+])
+```
+
+#### 2. Managing Database Connection Pool
+
+```typescript
+class DatabaseConnection {
+    constructor(private connectionId: number) {}
+
+    async query(sql: string) {
+        console.log(`Connection ${this.connectionId}: ${sql}`)
+        // Execute query
+    }
+}
+
+class ConnectionPool {
+    private connections: DatabaseConnection[] = []
+
+    constructor(private size: number, private sp: SynchronizerProvider) {
+        for (let i = 0; i < size; i++) {
+            this.connections.push(new DatabaseConnection(i))
+        }
+    }
+
+    async execute(sql: string) {
+        // Limit concurrent executions across the entire pool
+        const poolSync = this.sp.forObject(this, this.size)
+
+        return poolSync.synchronized(async () => {
+            // Actually select an available connection here
+            const conn = this.connections[0]
+            return conn.query(sql)
+        })
+    }
+}
+
+const pool = new ConnectionPool(10, sp)
+
+// Requests exceeding pool size (10) wait
+await Promise.all([...Array(100)].map((_, i) =>
+    pool.execute(`SELECT * FROM users WHERE id = ${i}`)
+))
+```
+
+#### 3. Reentrant Processing
+
+```typescript
+class UserService {
+    private sync = sp.forObject(this)
+
+    async getUserProfile(userId: string) {
+        return this.sync.synchronized(async () => {
+            const user = await fetchUser(userId)
+            const settings = await this.getUserSettings(userId)  // Reentrant call
+            return { ...user, settings }
+        })
+    }
+
+    async getUserSettings(userId: string) {
+        return this.sync.synchronized(async () => {
+            // No deadlock because reentrancy is allowed
+            return await fetchSettings(userId)
+        })
+    }
+}
+```
+
+### Other Features
+
+#### Creating CachedProvider
+
+```typescript
+const cache = sp.createCachedProvider({
+    factory: async () => {
+        return await fetchConfig()
+    },
+    defaultTTL: 60000
+})
+
+const config = await cache.get()
+```
+
+#### Executing TaskExecutor
+
+```typescript
+await sp.executeTasks({
+    maxTasksInFlight: 5,
+    taskSource: generateTasks(),
+    taskExecutor: async ({ task }) => {
+        await processTask(task)
+    }
+})
+```
+
+---
+
+## Synchronizer
+
+### Overview
+
+Synchronizer is a high-level interface that wraps Semaphore. It provides features such as timeout, throttling, event notification, and statistics.
+
+### Features
+
+- **Synchronized block execution**: Exclusive control of processing with `synchronized()` method
+- **Timeout**: Set upper limit for wait time with `timeout()`
+- **Throttle**: Reject pending requests with `throttle()` (error if cannot execute immediately)
+- **Event notification**: Monitor task lifecycle events
+- **Statistics**: Get real-time information on running tasks count, total task count, etc.
+- **Context information**: Assign providerId, synchronizerId, executionId to each execution
+
+### Basic Usage
+
+#### Normal Synchronized Block
+
+```typescript
+import { SynchronizerProvider } from 'ya-syn'
+
+const sp = new SynchronizerProvider()
+const sync = sp.createSynchronizer({
+    synchronizerId: 'MySync',
+    maxConcurrentExecution: 1  // Default is 1 (exclusive control)
+})
+
+let count = 0
+
+// Even if executed 100 times concurrently, processed sequentially
+await Promise.all([...Array(100)].map(async () => {
+    await sync.synchronized(async () => {
+        const current = count
+        await new Promise(resolve => setTimeout(resolve, 10))
+        count = current + 1
+    })
+}))
+
+console.log(count)  // 100 (correctly counted)
+```
+
+#### Semaphore (Controlling Concurrent Execution Count)
+
+```typescript
+const sync = sp.createSynchronizer({
+    maxConcurrentExecution: 3  // Max 3 concurrent executions
+})
+
+const startTime = Date.now()
+
+await Promise.all([...Array(10)].map(async (_, i) => {
+    await sync.synchronized(async () => {
+        console.log(`Task ${i} started at ${Date.now() - startTime}ms`)
+        await new Promise(resolve => setTimeout(resolve, 1000))
+        console.log(`Task ${i} finished at ${Date.now() - startTime}ms`)
+    })
+}))
+
+// Output:
+// Task 0 started at 0ms
+// Task 1 started at 1ms
+// Task 2 started at 2ms
+// Task 0 finished at 1000ms
+// Task 3 started at 1001ms  // Uses slot from finished task
+// ...
+```
+
+### Timeout Feature
+
+Throws an error if wait time is too long.
+
+```typescript
+const sync = sp.createSynchronizer({ maxConcurrentExecution: 1 })
+
+const tasks = [
+    // First task runs for a long time
+    sync.synchronized(async () => {
+        await new Promise(resolve => setTimeout(resolve, 5000))
+    }),
+
+    // Second task times out after 200ms
+    sync.timeout(200).synchronized(async () => {
+        console.log('This will not execute')
+    })
+]
+
+try {
+    await Promise.all(tasks)
+} catch (e) {
+    if (e instanceof SynchronizerTimeoutError) {
+        console.log('Timeout!')
+        console.log('Context:', e.context)
+    }
+}
+```
+
+### Throttle Feature
+
+Returns an error if it cannot execute immediately without waiting. Useful for API rate limiting.
+
+```typescript
+const sync = sp.createSynchronizer({ maxConcurrentExecution: 2 })
+
+const tasks = []
+for (let i = 0; i < 10; i++) {
+    tasks.push(
+        sync.throttle().synchronized(async () => {
+            console.log(`Task ${i} executing`)
+            await new Promise(resolve => setTimeout(resolve, 1000))
+        })
+    )
+}
+
+const results = await Promise.allSettled(tasks)
+
+// Only first 2 execute, rest rejected with SynchronizerThrottleError
+console.log(results.filter(r => r.status === 'fulfilled').length)  // 2
+console.log(results.filter(r => r.status === 'rejected').length)   // 8
+```
+
+### Event Monitoring
+
+You can monitor task lifecycle events.
+
+```typescript
+const sync = sp.createSynchronizer({
+    synchronizerId: 'MonitoredSync',
+    onEvent: (event) => {
+        console.log(`[${event.type}] executionId: ${event.context.executionId}`)
+        console.log(`  Running: ${event.stats.numberOfRunningTasks}`)
+        console.log(`  Total: ${event.stats.numberOfTasks}`)
+    }
+})
+
+await Promise.all([
+    sync.synchronized(async () => {
+        await new Promise(resolve => setTimeout(resolve, 100))
+    }),
+    sync.synchronized(async () => {
+        await new Promise(resolve => setTimeout(resolve, 200))
+    })
+])
+
+// Example output:
+// [Acquire] executionId: abc123...
+//   Running: 0
+//   Total: 1
+// [Acquired] executionId: abc123...
+//   Running: 1
+//   Total: 1
+// [Acquire] executionId: def456...
+//   Running: 1
+//   Total: 2
+// [Release] executionId: abc123...
+//   Running: 0
+//   Total: 1
+// [Acquired] executionId: def456...
+//   Running: 1
+//   Total: 1
+// [Release] executionId: def456...
+//   Running: 0
+//   Total: 0
+```
+
+### Event Types
+
+- **Acquire**: Task added to queue
+- **Acquired**: Task execution started
+- **Release**: Task execution completed
+- **Timeout**: Timeout occurred
+
+### Getting Statistics
+
+```typescript
+const sync = sp.createSynchronizer({ maxConcurrentExecution: 3 })
+
+// Check statistics in real-time
+console.log(sync.stats)
+// {
+//   maxConcurrentExecution: 3,
+//   numberOfRunningTasks: 0,
+//   numberOfTasks: 0
+// }
+
+const task1 = sync.synchronized(async () => {
+    console.log(sync.stats)
+    // numberOfRunningTasks: 1, numberOfTasks: 1
+    await new Promise(resolve => setTimeout(resolve, 1000))
+})
+
+const task2 = sync.synchronized(async () => {
+    console.log(sync.stats)
+    await new Promise(resolve => setTimeout(resolve, 1000))
+})
+
+await Promise.all([task1, task2])
+
+console.log(sync.stats)
+// numberOfRunningTasks: 0, numberOfTasks: 0
+```
+
+### Practical Examples
+
+#### 1. Database Batch Processing
+
+```typescript
+const dbSync = sp.createSynchronizer({
+    synchronizerId: 'DatabaseWriter',
+    maxConcurrentExecution: 5,  // Max 5 batches in parallel
+    onEvent: (event) => {
+        if (event.type === 'Acquired') {
+            console.log(`Processing batch ${event.context.executionId}`)
+            console.log(`Queue size: ${event.stats.numberOfTasks - event.stats.numberOfRunningTasks}`)
+        }
+    }
+})
+
+const batches = createBatchesFrom(largeDataset)
+
+await Promise.all(batches.map(batch =>
+    dbSync.synchronized(async () => {
+        await db.insertMany(batch)
+    })
+))
+```
+
+#### 2. File Download with Timeout
+
+```typescript
+const downloadSync = sp.createSynchronizer({
+    synchronizerId: 'Downloader',
+    maxConcurrentExecution: 3
+})
+
+async function downloadFile(url: string) {
+    try {
+        return await downloadSync.timeout(30000).synchronized(async () => {
+            const response = await fetch(url)
+            return await response.blob()
+        })
+    } catch (e) {
+        if (e instanceof SynchronizerTimeoutError) {
+            console.error(`Download timeout: ${url}`)
+        }
+        throw e
+    }
+}
+
+const files = await Promise.allSettled([
+    downloadFile('https://example.com/file1.zip'),
+    downloadFile('https://example.com/file2.zip'),
+    downloadFile('https://example.com/file3.zip'),
+])
+```
+
+#### 3. API Rate Limiting with Throttle
+
+```typescript
+const apiSync = sp.createSynchronizer({
+    synchronizerId: 'ApiRateLimiter',
+    maxConcurrentExecution: 10  // Max 10 concurrent requests
+})
+
+async function callApiWithThrottle(endpoint: string) {
+    try {
+        return await apiSync.throttle().synchronized(async () => {
+            const response = await fetch(`/api/${endpoint}`)
+            return response.json()
+        })
+    } catch (e) {
+        if (e instanceof SynchronizerThrottleError) {
+            // Retry later if too many requests
+            console.log('Too many requests, retry later')
+            return null
+        }
+        throw e
+    }
+}
+
+// Send 100 requests, but requests exceeding 10 are rejected
+const results = await Promise.allSettled(
+    [...Array(100)].map((_, i) => callApiWithThrottle(`data/${i}`))
+)
+
+const succeeded = results.filter(r => r.status === 'fulfilled' && r.value !== null)
+console.log(`Succeeded: ${succeeded.length}/100`)
+```
+
+### Context Information
+
+Each execution is automatically assigned the following context information.
+
+```typescript
+const sync = sp.createSynchronizer({
+    onEvent: (event) => {
+        console.log('Context:', event.context)
+        // {
+        //   providerId: "crypto-random-uuid",
+        //   synchronizerId: "crypto-random-uuid",
+        //   executionId: "crypto-random-uuid"
+        // }
+    }
+})
+
+await sync.synchronized(async (context) => {
+    // Context is also accessible within callback
+    console.log('Execution ID:', context.executionId)
+})
+```
+
+### Customizing executionId
+
+```typescript
+await sync.synchronized({
+    executionId: 'custom-id-12345',
+    cb: async (context) => {
+        console.log(context.executionId)  // "custom-id-12345"
+    }
+})
+```
+
+---
+
 ## Core Semaphore
 
 In the essentially single-threaded world of JavaScript, what the semaphore manages are asynchronous callbacks invoked via `async/await`. Therefore, instead of providing a traditional `acquire/release` interface typically found in locking mechanisms, this design protects the execution of callbacks using a semaphore.
