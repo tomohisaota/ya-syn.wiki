@@ -320,3 +320,194 @@ async get(ttl?: number) {
 
 This pattern returns values quickly without acquiring a lock on cache hits, and ensures the factory function executes only once even when multiple requests arrive simultaneously on cache misses.
 
+---
+
+## WeakIndexMap
+
+### Overview
+
+WeakIndexMap is a **map that manages objects with weak references, keyed by parameters**. Its primary use case is to **easily manage different caches for each key in combination with CachedProvider**.
+
+### Features
+
+- **Weak References (WeakRef)**: Holds objects with WeakRef, so it doesn't prevent garbage collection
+- **Flexible Key Conversion**: Customizable logic for converting parameters to string keys
+- **Auto/Manual GC**: Optional automatic cleanup of garbage-collected entries
+- **Type Safe**: Type-safe usage with TypeScript generics
+
+### Basic Usage
+
+```typescript
+import { WeakIndexMap } from 'ya-syn'
+
+// Manage different objects for each user ID
+const userDataMap = new WeakIndexMap({
+    // Convert parameter (userId) to string key
+    toKey: (userId: number) => `user:${userId}`,
+    // Generate object from parameter
+    toIndex: (userId: number) => ({
+        userId,
+        data: new Map()
+    })
+})
+
+// Same userId returns the same object
+const user1a = userDataMap.get(1)
+const user1b = userDataMap.get(1)
+console.log(user1a === user1b) // true
+
+// Different userId returns different object
+const user2 = userDataMap.get(2)
+console.log(user1a === user2) // false
+```
+
+### Combining with CachedProvider
+
+The most powerful use of WeakIndexMap is **combining it with CachedProvider to manage independent caches for each key**.
+
+#### 1. Separate Caches by User ID
+
+```typescript
+import { WeakIndexMap, SynchronizerProvider, CachedProvider } from 'ya-syn'
+
+const sp = new SynchronizerProvider()
+
+// Manage dedicated CachedProvider for each user ID
+const userCacheMap = new WeakIndexMap<number, CachedProvider<UserProfile>>({
+    toKey: (userId) => `user:${userId}`,
+    toIndex: (userId) => sp.createCachedProvider({
+        factory: async () => {
+            console.log(`Fetching profile for user ${userId}...`)
+            const response = await fetch(`/api/users/${userId}`)
+            return response.json()
+        },
+        defaultTTL: 60000  // Cache for 60 seconds
+    }),
+    gcInterval: 300000  // Cleanup unused caches every 5 minutes
+})
+
+// Get user 1's profile (first time: fetch)
+const profile1a = await userCacheMap.get(1).get()
+
+// Second access to same user (cache hit)
+const profile1b = await userCacheMap.get(1).get()
+
+// Different user's profile (different cache)
+const profile2 = await userCacheMap.get(2).get()
+```
+
+#### 2. Separate Caches by API Endpoint
+
+```typescript
+type ApiParams = {
+    endpoint: string
+    version: string
+}
+
+const apiCacheMap = new WeakIndexMap<ApiParams, CachedProvider<any>>({
+    toKey: ({ endpoint, version }) => `${version}:${endpoint}`,
+    toIndex: ({ endpoint, version }) => sp.createCachedProvider({
+        factory: async () => {
+            console.log(`Fetching ${version} ${endpoint}...`)
+            const response = await fetch(`/api/${version}${endpoint}`)
+            return response.json()
+        },
+        defaultTTL: 30000  // Cache for 30 seconds
+    })
+})
+
+// v1 user list
+const usersV1 = await apiCacheMap.get({
+    endpoint: '/users',
+    version: 'v1'
+}).get()
+
+// v2 user list (different cache)
+const usersV2 = await apiCacheMap.get({
+    endpoint: '/users',
+    version: 'v2'
+}).get()
+
+// v1 user list again (cache hit)
+const usersV1Again = await apiCacheMap.get({
+    endpoint: '/users',
+    version: 'v1'
+}).get()
+```
+
+#### 3. Manage Caches with Complex Parameter Combinations
+
+```typescript
+type SearchParams = {
+    query: string
+    filters: {
+        category?: string
+        priceRange?: [number, number]
+    }
+}
+
+const searchCacheMap = new WeakIndexMap<SearchParams, CachedProvider<SearchResult>>({
+    // Serialize parameters to create key
+    toKey: (params) => JSON.stringify({
+        query: params.query,
+        filters: params.filters
+    }),
+    toIndex: (params) => sp.createCachedProvider({
+        factory: async () => {
+            console.log('Executing search:', params)
+            const response = await fetch('/api/search', {
+                method: 'POST',
+                body: JSON.stringify(params)
+            })
+            return response.json()
+        },
+        defaultTTL: 120000  // Cache for 2 minutes
+    })
+})
+
+// Search 1
+const results1 = await searchCacheMap.get({
+    query: 'laptop',
+    filters: { category: 'electronics' }
+}).get()
+
+// Same search parameters (cache hit)
+const results1Again = await searchCacheMap.get({
+    query: 'laptop',
+    filters: { category: 'electronics' }
+}).get()
+
+// Different search parameters (different cache)
+const results2 = await searchCacheMap.get({
+    query: 'laptop',
+    filters: { category: 'electronics', priceRange: [500, 1000] }
+}).get()
+```
+
+### Garbage Collection
+
+WeakIndexMap uses WeakRef, so objects without references are automatically garbage collected. Specifying the `gcInterval` option periodically cleans up unnecessary entries.
+
+```typescript
+const cacheMap = new WeakIndexMap({
+    toKey: (id: number) => `${id}`,
+    toIndex: (id: number) => sp.createCachedProvider({
+        factory: async () => fetchData(id),
+        defaultTTL: 5000
+    }),
+    gcInterval: 60000  // Cleanup every 60 seconds
+})
+
+console.log(cacheMap.size) // Check map size
+
+// Manual GC is also possible
+cacheMap.gc()
+```
+
+### Benefits
+
+1. **Memory Efficient**: Unused caches are automatically released
+2. **Simple API**: Cache management per key can be written concisely
+3. **Type Safe**: Type checking works with TypeScript generics
+4. **Flexible**: Customizable conversion from arbitrary parameter types to keys
+
