@@ -320,18 +320,3 @@ async get(ttl?: number) {
 
 This pattern returns values quickly without acquiring a lock on cache hits, and ensures the factory function executes only once even when multiple requests arrive simultaneously on cache misses.
 
----
-
-## Types of LazyInitializer
-
-### CoreLazyInitializer
-
-A Lazy Initializer using **CoreSemaphore (concurrency of 1)** internally.
-
-⚠️ **Note**: **Deadlocks** if the same instance is referenced within the initialization process (no reentrancy detection).
-
-### LazyInitializer
-
-A Lazy Initializer using **Semaphore (concurrency of 1, with reentrancy detection)** internally.
-
-⚠️ **Note**: Throws a `SynchronizerReentrantExecutionError` exception if the same instance is referenced within the initialization process.
