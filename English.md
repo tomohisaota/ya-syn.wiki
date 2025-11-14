@@ -539,213 +539,102 @@ TaskExecutor is a class that **reads tasks from async generators and executes th
 }
 ```
 
-### Examples
+### Example
 
-#### 1. Batch File Processing
+Here's a practical example of bulk deleting objects with a specific prefix from AWS S3.
 
 ```typescript
 import { SynchronizerProvider } from 'ya-syn'
+import { S3Client, ListObjectsV2Command, DeleteObjectCommand } from '@aws-sdk/client-s3'
 
 const sp = new SynchronizerProvider()
+const s3Client = new S3Client({ region: 'us-east-1' })
 
-// File list
-const files = ['file1.txt', 'file2.txt', 'file3.txt', /* ...100 files */]
+const bucketName = 'my-bucket'
+const prefix = 'temp/2024/'  // Prefix of objects to delete
 
-// Process up to 3 files concurrently
-await sp.executeTasks({
-    maxTasksInFlight: 3,
-    taskSource: async function* () {
-        for (const file of files) {
-            yield {
-                executionId: `process:${file}`,
-                task: file
-            }
-        }
-    }(),
-    taskExecutor: async ({ task: filename }) => {
-        console.log(`Processing ${filename}...`)
-        const content = await readFile(filename)
-        const processed = await processContent(content)
-        await writeFile(`output/${filename}`, processed)
-        console.log(`Completed ${filename}`)
-    }
-})
-
-console.log('All files processed!')
-```
-
-#### 2. Batch API Calls
-
-```typescript
-const userIds = [1, 2, 3, 4, 5, /* ...1000 user IDs */]
-const results: UserProfile[] = []
-const errors: Error[] = []
+let totalObjects = 0
+let deletedObjects = 0
+let failedObjects = 0
 
 await sp.executeTasks({
-    // Process up to 5 requests concurrently
-    maxTasksInFlight: 5,
-    taskSource: async function* () {
-        for (const userId of userIds) {
-            yield {
-                executionId: `fetch-user:${userId}`,
-                task: userId
-            }
-        }
-    }(),
-    taskExecutor: async ({ task: userId }) => {
-        console.log(`Fetching user ${userId}...`)
-        const response = await fetch(`/api/users/${userId}`)
-        const profile = await response.json()
-        results.push(profile)
-    },
-    onTaskError: (error) => {
-        // Continue processing even if a task fails
-        console.error('Task failed:', error)
-        errors.push(error)
-    }
-})
-
-console.log(`Success: ${results.length}, Failed: ${errors.length}`)
-```
-
-#### 3. Separate Execution Phases
-
-Using `maxTasksInExecution` allows separate control of task fetching and execution.
-
-```typescript
-await sp.executeTasks({
-    maxTasksInFlight: 10,      // Up to 10 tasks loading/processing
-    maxTasksInExecution: 3,     // Up to 3 tasks executing simultaneously
-    taskSource: async function* () {
-        for (let i = 0; i < 100; i++) {
-            // Fetch next task from database (lightweight)
-            const task = await db.getNextTask()
-            yield {
-                executionId: `task:${task.id}`,
-                task
-            }
-        }
-    }(),
-    taskExecutor: async ({ task }) => {
-        // Heavy processing (CPU/memory intensive)
-        await performHeavyProcessing(task)
-    }
-})
-```
-
-#### 4. Merge Multiple Task Sources
-
-Use `mergeAsyncGenerators` to combine multiple async generators into one.
-
-```typescript
-import { mergeAsyncGenerators } from 'ya-syn'
-
-// Source 1: Local files
-async function* localFiles() {
-    const files = await readdir('./input')
-    for (const file of files) {
-        yield {
-            executionId: `local:${file}`,
-            task: { type: 'local', path: `./input/${file}` }
-        }
-    }
-}
-
-// Source 2: S3 bucket
-async function* s3Files() {
-    const files = await s3.listObjects({ Bucket: 'my-bucket' })
-    for (const file of files) {
-        yield {
-            executionId: `s3:${file.Key}`,
-            task: { type: 's3', key: file.Key }
-        }
-    }
-}
-
-// Process both sources together
-await sp.executeTasks({
-    maxTasksInFlight: 5,
-    taskSource: mergeAsyncGenerators([
-        localFiles(),
-        s3Files()
-    ]),
-    taskExecutor: async ({ task }) => {
-        if (task.type === 'local') {
-            await processLocalFile(task.path)
-        } else {
-            await processS3File(task.key)
-        }
-    }
-})
-```
-
-#### 5. Progress Display and Error Handling
-
-```typescript
-let completed = 0
-let failed = 0
-const total = 1000
-
-await sp.executeTasks({
+    // Delete up to 10 objects concurrently
     maxTasksInFlight: 10,
+
+    // Task source: List objects from S3 (with pagination support)
     taskSource: async function* () {
-        for (let i = 0; i < total; i++) {
-            yield {
-                executionId: `task:${i}`,
-                task: i
-            }
-        }
-    }(),
-    taskExecutor: async ({ task }) => {
-        await processTask(task)
-        completed++
+        let continuationToken: string | undefined = undefined
 
-        // Progress display
-        if (completed % 100 === 0) {
-            console.log(`Progress: ${completed}/${total} (${Math.round(completed/total*100)}%)`)
-        }
-    },
-    onTaskError: (error) => {
-        failed++
-        console.error(`Task failed (${failed} failures so far):`, error.message)
-    }
-})
+        do {
+            // List objects from S3
+            const command = new ListObjectsV2Command({
+                Bucket: bucketName,
+                Prefix: prefix,
+                ContinuationToken: continuationToken,
+                MaxKeys: 1000  // Max 1000 objects per request
+            })
 
-console.log(`Finished: ${completed} succeeded, ${failed} failed`)
-```
+            const response = await s3Client.send(command)
 
-#### 6. Dynamic Task Generation
-
-```typescript
-// Fetch all data from paginated API
-await sp.executeTasks({
-    maxTasksInFlight: 3,
-    taskSource: async function* () {
-        let page = 1
-        let hasMore = true
-
-        while (hasMore) {
-            // Fetch page info
-            const pageInfo = await fetch(`/api/data?page=${page}`)
-            const { items, nextPage } = await pageInfo.json()
-
-            // Yield each item as a task
-            for (const item of items) {
-                yield {
-                    executionId: `item:${item.id}`,
-                    task: item
+            // Yield each object as a task
+            if (response.Contents) {
+                for (const obj of response.Contents) {
+                    if (obj.Key) {
+                        totalObjects++
+                        yield {
+                            executionId: `delete:${obj.Key}`,
+                            task: {
+                                key: obj.Key,
+                                size: obj.Size || 0
+                            }
+                        }
+                    }
                 }
             }
 
-            hasMore = nextPage !== null
-            page = nextPage
-        }
+            // Check if there are more pages
+            continuationToken = response.NextContinuationToken
+            console.log(`Listed ${totalObjects} objects so far...`)
+
+        } while (continuationToken)
+
+        console.log(`Total objects to delete: ${totalObjects}`)
     }(),
-    taskExecutor: async ({ task: item }) => {
-        await processItem(item)
+
+    // Task executor: Delete each object
+    taskExecutor: async ({ task }) => {
+        const command = new DeleteObjectCommand({
+            Bucket: bucketName,
+            Key: task.key
+        })
+
+        await s3Client.send(command)
+        deletedObjects++
+
+        // Progress display (every 100 objects)
+        if (deletedObjects % 100 === 0) {
+            console.log(`Progress: ${deletedObjects}/${totalObjects} objects deleted (${Math.round(deletedObjects/totalObjects*100)}%)`)
+        }
+    },
+
+    // Error handling: Log failures and continue processing
+    onTaskError: (error) => {
+        failedObjects++
+        console.error(`Delete failed (${failedObjects} failures so far):`, error.message)
     }
 })
+
+console.log('Deletion complete!')
+console.log(`Success: ${deletedObjects}, Failed: ${failedObjects}, Total: ${totalObjects}`)
 ```
+
+This example demonstrates:
+
+1. **Dynamic task generation**: Enumerate objects with `listObjectsV2` pagination
+2. **Concurrent deletion**: Delete up to 10 objects simultaneously
+3. **Progress display**: Log progress every 100 objects
+4. **Error handling**: Continue overall processing even if individual deletions fail
+5. **Statistics**: Display success/failure/total counts at the end
 
 ### maxTasksInFlight vs maxTasksInExecution
 
