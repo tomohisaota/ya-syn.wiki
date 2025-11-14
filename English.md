@@ -511,3 +511,266 @@ cacheMap.gc()
 3. **Type Safe**: Type checking works with TypeScript generics
 4. **Flexible**: Customizable conversion from arbitrary parameter types to keys
 
+---
+
+## TaskExecutor
+
+### Overview
+
+TaskExecutor is a class that **reads tasks from async generators and executes them while controlling concurrency**. It's useful for efficiently processing large numbers of tasks.
+
+### Features
+
+- **Concurrency Control**: Limit concurrent tasks with `maxTasksInFlight`
+- **Execution Control**: Further limit executing tasks with `maxTasksInExecution` (optional)
+- **Async Generator**: Use AsyncGenerator as task source
+- **Error Handling**: Handle errors individually with `onTaskError` callback
+- **Multiple Sources**: Merge multiple generators with `mergeAsyncGenerators`
+
+### Parameters
+
+```typescript
+{
+    maxTasksInFlight: number,        // Total number of concurrent tasks
+    maxTasksInExecution?: number,    // Number of tasks in execution (optional)
+    taskSource: AsyncGenerator,      // Generator providing tasks
+    taskExecutor: (task) => Promise, // Function to execute each task
+    onTaskError?: (error) => void    // Error handling (optional)
+}
+```
+
+### Examples
+
+#### 1. Batch File Processing
+
+```typescript
+import { SynchronizerProvider } from 'ya-syn'
+
+const sp = new SynchronizerProvider()
+
+// File list
+const files = ['file1.txt', 'file2.txt', 'file3.txt', /* ...100 files */]
+
+// Process up to 3 files concurrently
+await sp.executeTasks({
+    maxTasksInFlight: 3,
+    taskSource: async function* () {
+        for (const file of files) {
+            yield {
+                executionId: `process:${file}`,
+                task: file
+            }
+        }
+    }(),
+    taskExecutor: async ({ task: filename }) => {
+        console.log(`Processing ${filename}...`)
+        const content = await readFile(filename)
+        const processed = await processContent(content)
+        await writeFile(`output/${filename}`, processed)
+        console.log(`Completed ${filename}`)
+    }
+})
+
+console.log('All files processed!')
+```
+
+#### 2. Batch API Calls
+
+```typescript
+const userIds = [1, 2, 3, 4, 5, /* ...1000 user IDs */]
+const results: UserProfile[] = []
+const errors: Error[] = []
+
+await sp.executeTasks({
+    // Process up to 5 requests concurrently
+    maxTasksInFlight: 5,
+    taskSource: async function* () {
+        for (const userId of userIds) {
+            yield {
+                executionId: `fetch-user:${userId}`,
+                task: userId
+            }
+        }
+    }(),
+    taskExecutor: async ({ task: userId }) => {
+        console.log(`Fetching user ${userId}...`)
+        const response = await fetch(`/api/users/${userId}`)
+        const profile = await response.json()
+        results.push(profile)
+    },
+    onTaskError: (error) => {
+        // Continue processing even if a task fails
+        console.error('Task failed:', error)
+        errors.push(error)
+    }
+})
+
+console.log(`Success: ${results.length}, Failed: ${errors.length}`)
+```
+
+#### 3. Separate Execution Phases
+
+Using `maxTasksInExecution` allows separate control of task fetching and execution.
+
+```typescript
+await sp.executeTasks({
+    maxTasksInFlight: 10,      // Up to 10 tasks loading/processing
+    maxTasksInExecution: 3,     // Up to 3 tasks executing simultaneously
+    taskSource: async function* () {
+        for (let i = 0; i < 100; i++) {
+            // Fetch next task from database (lightweight)
+            const task = await db.getNextTask()
+            yield {
+                executionId: `task:${task.id}`,
+                task
+            }
+        }
+    }(),
+    taskExecutor: async ({ task }) => {
+        // Heavy processing (CPU/memory intensive)
+        await performHeavyProcessing(task)
+    }
+})
+```
+
+#### 4. Merge Multiple Task Sources
+
+Use `mergeAsyncGenerators` to combine multiple async generators into one.
+
+```typescript
+import { mergeAsyncGenerators } from 'ya-syn'
+
+// Source 1: Local files
+async function* localFiles() {
+    const files = await readdir('./input')
+    for (const file of files) {
+        yield {
+            executionId: `local:${file}`,
+            task: { type: 'local', path: `./input/${file}` }
+        }
+    }
+}
+
+// Source 2: S3 bucket
+async function* s3Files() {
+    const files = await s3.listObjects({ Bucket: 'my-bucket' })
+    for (const file of files) {
+        yield {
+            executionId: `s3:${file.Key}`,
+            task: { type: 's3', key: file.Key }
+        }
+    }
+}
+
+// Process both sources together
+await sp.executeTasks({
+    maxTasksInFlight: 5,
+    taskSource: mergeAsyncGenerators([
+        localFiles(),
+        s3Files()
+    ]),
+    taskExecutor: async ({ task }) => {
+        if (task.type === 'local') {
+            await processLocalFile(task.path)
+        } else {
+            await processS3File(task.key)
+        }
+    }
+})
+```
+
+#### 5. Progress Display and Error Handling
+
+```typescript
+let completed = 0
+let failed = 0
+const total = 1000
+
+await sp.executeTasks({
+    maxTasksInFlight: 10,
+    taskSource: async function* () {
+        for (let i = 0; i < total; i++) {
+            yield {
+                executionId: `task:${i}`,
+                task: i
+            }
+        }
+    }(),
+    taskExecutor: async ({ task }) => {
+        await processTask(task)
+        completed++
+
+        // Progress display
+        if (completed % 100 === 0) {
+            console.log(`Progress: ${completed}/${total} (${Math.round(completed/total*100)}%)`)
+        }
+    },
+    onTaskError: (error) => {
+        failed++
+        console.error(`Task failed (${failed} failures so far):`, error.message)
+    }
+})
+
+console.log(`Finished: ${completed} succeeded, ${failed} failed`)
+```
+
+#### 6. Dynamic Task Generation
+
+```typescript
+// Fetch all data from paginated API
+await sp.executeTasks({
+    maxTasksInFlight: 3,
+    taskSource: async function* () {
+        let page = 1
+        let hasMore = true
+
+        while (hasMore) {
+            // Fetch page info
+            const pageInfo = await fetch(`/api/data?page=${page}`)
+            const { items, nextPage } = await pageInfo.json()
+
+            // Yield each item as a task
+            for (const item of items) {
+                yield {
+                    executionId: `item:${item.id}`,
+                    task: item
+                }
+            }
+
+            hasMore = nextPage !== null
+            page = nextPage
+        }
+    }(),
+    taskExecutor: async ({ task: item }) => {
+        await processItem(item)
+    }
+})
+```
+
+### maxTasksInFlight vs maxTasksInExecution
+
+- **maxTasksInFlight**: Total of queued + executing tasks
+- **maxTasksInExecution**: Number of actually executing tasks (unlimited if omitted)
+
+```typescript
+// Example: File reading (light) → Processing (heavy)
+await sp.executeTasks({
+    maxTasksInFlight: 20,      // Can load up to 20 files
+    maxTasksInExecution: 5,     // Can process up to 5 files
+    taskSource: fileGenerator(),
+    taskExecutor: async ({ task }) => {
+        // File loading is queued, but
+        // actual heavy processing runs max 5 in parallel
+        await heavyProcessing(task)
+    }
+})
+```
+
+### Benefits
+
+1. **Efficient Resource Management**: Control concurrency for appropriate system resource usage
+2. **Scalable**: Memory-efficient processing even with large numbers of tasks
+3. **Flexible Error Handling**: Handle errors per task while continuing overall processing
+4. **Easy Progress Management**: Dynamic task generation with generator pattern
+5. **Multiple Source Support**: Merge tasks from different sources with `mergeAsyncGenerators`
+
