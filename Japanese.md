@@ -1109,6 +1109,7 @@ TaskExecutorは、**非同期ジェネレーターからタスクを読み取り
 {
     maxTasksInFlight: number,        // 同時に処理できるタスクの総数
     maxTasksInExecution?: number,    // 同時に実行中のタスクの数（省略可）
+    bucket?: IBucket,                // フロー制御用バケット（省略可）
     taskSource: AsyncGenerator,      // タスクを供給するジェネレーター
     taskExecutor: (task) => Promise, // 各タスクを実行する関数
     onTaskError?: (error) => void    // エラーハンドリング（省略可）
@@ -1249,4 +1250,127 @@ await sp.executeTasks({
 3. **柔軟なエラーハンドリング**: タスク単位でエラーを処理し、全体の処理は継続
 4. **進捗管理が容易**: ジェネレーターパターンで動的なタスク生成が可能
 5. **複数ソース対応**: `mergeAsyncGenerators`で異なるソースからタスクを統合
+
+---
+
+## Bucket（フロー制御）
+
+### 概要
+
+Bucketは、タスク実行のレート制限のための**バケットベースのフロー制御**を提供します。**Token Bucket**（バースト許容）と**Leaky Bucket**（出力レート平滑化）の2つのアルゴリズムをサポートしています。
+
+### 特徴
+
+- **Token Bucket**: トークンが一定レートで補充され、最大容量まで蓄積。トークンがあればバーストを許容。
+- **Leaky Bucket**: タスクが一定レートで放出され、バーストを平滑化。
+- **TaskExecutor統合**: `bucket`パラメータを通じてTaskExecutorと連携可能。
+
+### Token Bucket
+
+トークンが一定レートで補充されます。トークンがあればタスクは即座に実行され、なければ次の補充まで待機します。
+
+```typescript
+import { TokenBucket, SynchronizerProvider } from 'ya-syn'
+
+const sp = new SynchronizerProvider()
+
+// 1秒あたり5トークン、最大10トークンまで蓄積可能
+const bucket = new TokenBucket({
+    capacity: 10,          // 最大トークン数
+    refillRate: 5,         // インターバルごとの補充トークン数
+    refillInterval: 1000,  // 補充間隔（ms）
+    initialTokens: 0       // 初期トークン数（デフォルト: 0）
+})
+
+await sp.executeTasks({
+    maxTasksInFlight: 100,
+    bucket,  // レート制限を適用
+    taskSource: async function* () {
+        for (let i = 0; i < 50; i++) {
+            yield { task: i }
+        }
+    }(),
+    taskExecutor: async ({ task }) => {
+        console.log(`Processing task ${task}`)
+        await processTask(task)
+    }
+})
+```
+
+#### Token Bucketの動作
+
+- トークンがあれば、タスクは即座に実行（1トークン消費）
+- トークンがなければ、次の補充まで待機
+- トークンは`capacity`まで蓄積可能（バースト処理を許容）
+
+### Leaky Bucket
+
+入力レートに関係なく、タスクは一定レートで放出されます。これによりバーストが平滑化されます。
+
+```typescript
+import { LeakyBucket, SynchronizerProvider } from 'ya-syn'
+
+const sp = new SynchronizerProvider()
+
+// 1秒あたり10タスクを放出（= 100msごとに1タスク）
+const bucket = new LeakyBucket({
+    leakRate: 10,          // インターバルごとの放出タスク数
+    leakInterval: 1000     // 放出間隔（ms）
+})
+
+await sp.executeTasks({
+    maxTasksInFlight: 100,
+    bucket,
+    taskSource: async function* () {
+        for (let i = 0; i < 50; i++) {
+            yield { task: i }
+        }
+    }(),
+    taskExecutor: async ({ task }) => {
+        console.log(`Processing task ${task}`)
+        await processTask(task)
+    }
+})
+```
+
+#### Leaky Bucketの動作
+
+- 最初のタスクは即座に実行
+- 以降のタスクは一定間隔（`leakInterval / leakRate`）で放出
+- 入力レートに関係なく、出力レートは一定
+
+### 比較
+
+| | Token Bucket | Leaky Bucket |
+|---|---|---|
+| **バースト処理** | 許容（capacityまで） | 平滑化 |
+| **出力レート** | 可変（蓄積トークンに依存） | 一定 |
+| **ユースケース** | バースト許容のAPIレート制限 | 安定した負荷分散 |
+| **例：10/秒** | トークンがあれば10タスクを即時実行可能 | 常に約100ms間隔 |
+
+### 並行実行制御との組み合わせ
+
+Bucketは`maxTasksInFlight`や`maxTasksInExecution`と組み合わせて、きめ細かい制御が可能です。
+
+```typescript
+await sp.executeTasks({
+    maxTasksInFlight: 20,       // キュー + 実行中で最大20タスク
+    maxTasksInExecution: 5,     // 同時実行は最大5タスク
+    bucket: new TokenBucket({   // レート制限: 10タスク/秒
+        capacity: 10,
+        refillRate: 10,
+        refillInterval: 1000,
+        initialTokens: 10
+    }),
+    taskSource: taskGenerator(),
+    taskExecutor: async ({ task }) => {
+        await processTask(task)
+    }
+})
+```
+
+この設定では：
+1. キュー + 実行中のタスクを20に制限
+2. 同時実行を5に制限
+3. 10タスク/秒にレート制限（最大10までバースト許容）
 

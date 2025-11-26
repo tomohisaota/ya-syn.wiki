@@ -1089,6 +1089,7 @@ TaskExecutor is a class that **reads tasks from async generators and executes th
 {
     maxTasksInFlight: number,        // Total number of concurrent tasks
     maxTasksInExecution?: number,    // Number of tasks in execution (optional)
+    bucket?: IBucket,                // Bucket for flow control (optional)
     taskSource: AsyncGenerator,      // Generator providing tasks
     taskExecutor: (task) => Promise, // Function to execute each task
     onTaskError?: (error) => void    // Error handling (optional)
@@ -1229,4 +1230,127 @@ await sp.executeTasks({
 3. **Flexible Error Handling**: Handle errors per task while continuing overall processing
 4. **Easy Progress Management**: Dynamic task generation with generator pattern
 5. **Multiple Source Support**: Merge tasks from different sources with `mergeAsyncGenerators`
+
+---
+
+## Bucket (Flow Control)
+
+### Overview
+
+Bucket provides **bucket-based flow control** for rate limiting task execution. Two algorithms are supported: **Token Bucket** (allows bursts) and **Leaky Bucket** (smooths output rate).
+
+### Features
+
+- **Token Bucket**: Tokens are refilled at a constant rate up to capacity. Allows bursts when tokens are available.
+- **Leaky Bucket**: Tasks are released at a constant rate, smoothing out bursts.
+- **TaskExecutor Integration**: Can be used with TaskExecutor via the `bucket` parameter.
+
+### Token Bucket
+
+Tokens are refilled at a constant rate. When a token is available, tasks execute immediately. When no tokens are available, tasks wait for the next refill.
+
+```typescript
+import { TokenBucket, SynchronizerProvider } from 'ya-syn'
+
+const sp = new SynchronizerProvider()
+
+// 5 tokens per second, max 10 tokens can accumulate
+const bucket = new TokenBucket({
+    capacity: 10,          // Maximum token count
+    refillRate: 5,         // Tokens added per interval
+    refillInterval: 1000,  // Refill interval (ms)
+    initialTokens: 0       // Initial tokens (default: 0)
+})
+
+await sp.executeTasks({
+    maxTasksInFlight: 100,
+    bucket,  // Apply rate limiting
+    taskSource: async function* () {
+        for (let i = 0; i < 50; i++) {
+            yield { task: i }
+        }
+    }(),
+    taskExecutor: async ({ task }) => {
+        console.log(`Processing task ${task}`)
+        await processTask(task)
+    }
+})
+```
+
+#### Token Bucket Behavior
+
+- If tokens are available, task executes immediately (consumes 1 token)
+- If no tokens, task waits until next refill
+- Tokens accumulate up to `capacity` (allows burst processing)
+
+### Leaky Bucket
+
+Tasks are released at a steady rate, regardless of input rate. This smooths out bursts.
+
+```typescript
+import { LeakyBucket, SynchronizerProvider } from 'ya-syn'
+
+const sp = new SynchronizerProvider()
+
+// Release 10 tasks per second (= 1 task every 100ms)
+const bucket = new LeakyBucket({
+    leakRate: 10,          // Tasks released per interval
+    leakInterval: 1000     // Leak interval (ms)
+})
+
+await sp.executeTasks({
+    maxTasksInFlight: 100,
+    bucket,
+    taskSource: async function* () {
+        for (let i = 0; i < 50; i++) {
+            yield { task: i }
+        }
+    }(),
+    taskExecutor: async ({ task }) => {
+        console.log(`Processing task ${task}`)
+        await processTask(task)
+    }
+})
+```
+
+#### Leaky Bucket Behavior
+
+- First task executes immediately
+- Subsequent tasks are released at a steady interval (`leakInterval / leakRate`)
+- Output rate is constant regardless of input rate
+
+### Comparison
+
+| | Token Bucket | Leaky Bucket |
+|---|---|---|
+| **Burst Handling** | Allows bursts (up to capacity) | Smooths bursts |
+| **Output Rate** | Variable (depends on accumulated tokens) | Constant |
+| **Use Case** | API rate limits with burst allowance | Steady load distribution |
+| **Example: 10/sec** | Can process 10 immediately if tokens available | Always ~100ms interval |
+
+### Combining with Concurrency Control
+
+Bucket can be combined with `maxTasksInFlight` and `maxTasksInExecution` for fine-grained control.
+
+```typescript
+await sp.executeTasks({
+    maxTasksInFlight: 20,       // Max 20 tasks in queue + executing
+    maxTasksInExecution: 5,     // Max 5 tasks executing concurrently
+    bucket: new TokenBucket({   // Rate limit: 10 tasks/second
+        capacity: 10,
+        refillRate: 10,
+        refillInterval: 1000,
+        initialTokens: 10
+    }),
+    taskSource: taskGenerator(),
+    taskExecutor: async ({ task }) => {
+        await processTask(task)
+    }
+})
+```
+
+This configuration:
+1. Limits queue + executing tasks to 20
+2. Limits concurrent execution to 5
+3. Rate limits to 10 tasks/second (with burst up to 10)
 
