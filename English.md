@@ -4,6 +4,10 @@
 
 ya-syn is a library that provides synchronization control for asynchronous operations in JavaScript. In single-threaded JavaScript environments, it properly manages the execution of asynchronous callbacks using async/await.
 
+https://github.com/user-attachments/assets/7e6d3681-4ca9-4764-95f8-11ccdcc4cb3a
+
+*Intro video (46s). LazyInitializer, CachedProvider and TaskExecutor, compared against hand-rolled code using real recordings of both.*
+
 ---
 
 ## SynchronizerProvider
@@ -615,6 +619,10 @@ An enhanced version of Core Semaphore with **reentrancy detection** functionalit
 
 As the name suggests, LazyInitializer is a utility for **performing asynchronous initialization exactly once**.
 
+![LazyInitializer: connect() runs once even when get() is called concurrently](https://raw.githubusercontent.com/wiki/tomohisaota/ya-syn/images/lazy-en.gif)
+
+*Top: a hand-rolled `if (!db) db = await connect()`. Bottom: `LazyInitializer`. A real recording of five nearly simultaneous `get()` calls.*
+
 ### Use Cases
 
 Useful for asynchronous initialization in places where `await` cannot be used, such as constructors. The initialization process can be deferred until the value is actually needed.
@@ -701,6 +709,10 @@ const value = await config.get()
 ### Overview
 
 CachedProvider is a class that provides **TTL (Time To Live) based asynchronous caching**. It uses a Synchronizer internally to ensure that even when multiple requests experience cache misses simultaneously, the factory function is executed only once (preventing the Thundering Herd problem).
+
+![CachedProvider: one fetch, even at the moment the cache expires](https://raw.githubusercontent.com/wiki/tomohisaota/ya-syn/images/cache-en.gif)
+
+*Top: a hand-rolled TTL cache. Bottom: `CachedProvider` (TTL 1000ms, fetch 250ms). A real recording of calls bunching up at startup and right after expiry.*
 
 ### Features
 
@@ -1074,6 +1086,10 @@ cacheMap.gc()
 ### Overview
 
 TaskExecutor is a class that **reads tasks from async generators and executes them while controlling concurrency**. It's useful for efficiently processing large numbers of tasks.
+
+![TaskExecutor: same parallelism of 3, no idle slots](https://raw.githubusercontent.com/wiki/tomohisaota/ya-syn/images/tasks-en.gif)
+
+*Top: a loop that runs `Promise.all` 3 at a time. Bottom: `executeTasks` (`maxTasksInExecution: 3`). A real recording of 10 tasks, both with parallelism 3.*
 
 ### Features
 

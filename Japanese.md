@@ -4,6 +4,10 @@
 
 ya-synは、JavaScriptの非同期処理における同期制御を提供するライブラリです。シングルスレッドで動作するJavaScript環境において、async/awaitによる非同期コールバックの実行を適切に管理します。
 
+https://github.com/user-attachments/assets/ec5bd07f-af4e-4a70-a5e5-a779e5d32866
+
+*紹介動画（46 秒）。LazyInitializer・CachedProvider・TaskExecutor を、素朴な実装と ya-syn を実際に動かした記録で比べています。*
+
 ---
 
 ## SynchronizerProvider
@@ -635,6 +639,10 @@ Core Semaphoreに**ロック再入検出機能**を追加した拡張版です�
 
 LazyInitializerは、その名の通り**非同期初期化を1回だけ行う**ためのユーティリティです。
 
+![LazyInitializer：同時に get() しても connect() は 1 回](https://raw.githubusercontent.com/wiki/tomohisaota/ya-syn/images/lazy-ja.gif)
+
+*上が素朴な `if (!db) db = await connect()`、下が `LazyInitializer`。5 つの `get()` をほぼ同時に呼んだときの実際の記録です。*
+
 ### 用途
 
 コンストラクタなど`await`が使えない場所での非同期初期化に便利です。初期化処理を実際に値が必要になるまで遅延できます。
@@ -721,6 +729,10 @@ const value = await config.get()
 ### 概要
 
 CachedProviderは、**TTL（Time To Live）ベースの非同期キャッシュ**を提供するクラスです。内部でSynchronizerを使用して、複数のリクエストが同時にキャッシュミスした場合でも、ファクトリ関数が1回だけ実行されるようにします（Thundering Herd問題の回避）。
+
+![CachedProvider：期限切れの瞬間も fetch は 1 回](https://raw.githubusercontent.com/wiki/tomohisaota/ya-syn/images/cache-ja.gif)
+
+*上が素朴な TTL キャッシュ、下が `CachedProvider`（TTL 1000ms、fetch 250ms）。起動直後と期限切れ直後に呼び出しが集まったときの実際の記録です。*
 
 ### 特徴
 
@@ -1094,6 +1106,10 @@ cacheMap.gc()
 ### 概要
 
 TaskExecutorは、**非同期ジェネレーターからタスクを読み取り、並行実行数を制御しながらタスクを実行する**クラスです。大量のタスクを効率的に処理したい場合に便利です。
+
+![TaskExecutor：同じ並列 3 でも、空いた枠をすぐ埋める](https://raw.githubusercontent.com/wiki/tomohisaota/ya-syn/images/tasks-ja.gif)
+
+*上が 3 本ずつ `Promise.all` するループ、下が `executeTasks`（`maxTasksInExecution: 3`）。どちらも並列 3 で 10 件を処理したときの実際の記録です。*
 
 ### 特徴
 
